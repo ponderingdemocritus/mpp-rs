@@ -1101,23 +1101,37 @@ where
         }))
     }
 
-    /// Verify a session credential.
-    pub async fn verify_session(
+    /// Generate a session challenge bound to the exact captured request body bytes.
+    #[cfg(feature = "tempo")]
+    pub fn session_challenge_with_details_and_body(
+        &self,
+        amount: &str,
+        currency: &str,
+        recipient: &str,
+        options: super::SessionChallengeOptions<'_>,
+        body: &[u8],
+    ) -> crate::error::Result<PaymentChallenge> {
+        let challenge =
+            self.session_challenge_with_details(amount, currency, recipient, options)?;
+        Ok(self.with_body_digest(challenge, body))
+    }
+
+    fn validate_session_envelope(
         &self,
         credential: &PaymentCredential,
-    ) -> std::result::Result<SessionVerifyResult, crate::protocol::traits::VerificationError> {
-        let session = self.session_method.as_ref().ok_or_else(|| {
-            crate::protocol::traits::VerificationError::new("No session method configured")
-        })?;
-
+        body: Option<&[u8]>,
+    ) -> std::result::Result<
+        crate::protocol::intents::SessionRequest,
+        crate::protocol::traits::VerificationError,
+    > {
         self.verify_hmac_and_expiry(credential)?;
+        self.verify_body_digest(credential, body)?;
         self.verify_opaque(credential)?;
 
         let request: crate::protocol::intents::SessionRequest =
             credential.challenge.request.decode().map_err(|e| {
                 crate::protocol::traits::VerificationError::new(format!(
-                    "Failed to decode session request: {}",
-                    e
+                    "Failed to decode session request: {e}"
                 ))
             })?;
 
@@ -1144,6 +1158,78 @@ where
                     crate::protocol::traits::ErrorCode::CredentialMismatch,
                 ));
             }
+        }
+
+        Ok(request)
+    }
+
+    /// Inspect a session credential without accepting payment or mutating channel state.
+    pub async fn inspect_session(
+        &self,
+        credential: &PaymentCredential,
+    ) -> std::result::Result<
+        crate::protocol::traits::SessionInspection,
+        crate::protocol::traits::VerificationError,
+    > {
+        self.inspect_session_inner(credential, None).await
+    }
+
+    /// Inspect a session credential bound to the exact captured request body bytes.
+    pub async fn inspect_session_with_body(
+        &self,
+        credential: &PaymentCredential,
+        body: &[u8],
+    ) -> std::result::Result<
+        crate::protocol::traits::SessionInspection,
+        crate::protocol::traits::VerificationError,
+    > {
+        self.inspect_session_inner(credential, Some(body)).await
+    }
+
+    async fn inspect_session_inner(
+        &self,
+        credential: &PaymentCredential,
+        body: Option<&[u8]>,
+    ) -> std::result::Result<
+        crate::protocol::traits::SessionInspection,
+        crate::protocol::traits::VerificationError,
+    > {
+        let session = self.session_method.as_ref().ok_or_else(|| {
+            crate::protocol::traits::VerificationError::new("No session method configured")
+        })?;
+        let request = self.validate_session_envelope(credential, body)?;
+        session.inspect(credential, &request).await
+    }
+
+    /// Verify a session credential.
+    pub async fn verify_session(
+        &self,
+        credential: &PaymentCredential,
+    ) -> std::result::Result<SessionVerifyResult, crate::protocol::traits::VerificationError> {
+        self.verify_session_inner(credential, None).await
+    }
+
+    /// Verify and accept a session credential bound to exact captured body bytes.
+    pub async fn verify_session_with_body(
+        &self,
+        credential: &PaymentCredential,
+        body: &[u8],
+    ) -> std::result::Result<SessionVerifyResult, crate::protocol::traits::VerificationError> {
+        self.verify_session_inner(credential, Some(body)).await
+    }
+
+    async fn verify_session_inner(
+        &self,
+        credential: &PaymentCredential,
+        body: Option<&[u8]>,
+    ) -> std::result::Result<SessionVerifyResult, crate::protocol::traits::VerificationError> {
+        let session = self.session_method.as_ref().ok_or_else(|| {
+            crate::protocol::traits::VerificationError::new("No session method configured")
+        })?;
+
+        let request = self.validate_session_envelope(credential, body)?;
+        if session.should_inspect(credential, &request) {
+            session.inspect(credential, &request).await?;
         }
 
         let receipt = session.verify_session(credential, &request).await?;
@@ -3109,6 +3195,31 @@ mod tests {
             "tempo"
         }
 
+        fn supports_inspection(&self) -> bool {
+            true
+        }
+
+        fn inspect(
+            &self,
+            credential: &PaymentCredential,
+            request: &crate::protocol::intents::SessionRequest,
+        ) -> impl Future<
+            Output = std::result::Result<
+                crate::protocol::traits::SessionInspection,
+                VerificationError,
+            >,
+        > + Send {
+            let inspection = crate::protocol::traits::SessionInspection::new(
+                credential,
+                request,
+                serde_json::json!({
+                    "action": credential.payload["action"],
+                    "channelId": credential.payload["channelId"],
+                }),
+            );
+            async move { Ok(inspection) }
+        }
+
         fn verify_session(
             &self,
             _credential: &PaymentCredential,
@@ -3238,6 +3349,62 @@ mod tests {
         assert!(session_result.receipt.is_success());
         assert_eq!(session_result.receipt.reference, "0xsession_ref");
         assert!(session_result.management_response.is_none());
+    }
+
+    #[cfg(feature = "tempo")]
+    #[tokio::test]
+    async fn inspect_session_returns_verified_facts_without_accepting_payment() {
+        let mpp = create_session_test_mpp();
+        let credential = make_session_credential(
+            &mpp,
+            serde_json::json!({
+                "action": "voucher",
+                "channelId": "0xabc",
+                "cumulativeAmount": "5000",
+                "signature": "0xdef"
+            }),
+        );
+
+        let inspection = mpp.inspect_session(&credential).await.unwrap();
+
+        assert_eq!(inspection.method.as_str(), "tempo");
+        assert_eq!(inspection.intent.as_str(), "session");
+        assert_eq!(inspection.details["action"], "voucher");
+        assert_eq!(inspection.details["channelId"], "0xabc");
+    }
+
+    #[cfg(feature = "tempo")]
+    #[tokio::test]
+    async fn inspect_session_binds_the_exact_captured_body_bytes() {
+        let mpp = create_session_test_mpp();
+        let challenge = mpp
+            .session_challenge_with_details_and_body(
+                "1000",
+                "0x20c0000000000000000000000000000000000000",
+                "0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2",
+                super::super::SessionChallengeOptions::default(),
+                br#"{"model":"openai/gpt-5.6-luna"}"#,
+            )
+            .unwrap();
+        let credential = PaymentCredential::new(
+            challenge.to_echo(),
+            serde_json::json!({
+                "action": "voucher",
+                "channelId": "0xabc",
+                "cumulativeAmount": "5000",
+                "signature": "0xdef"
+            }),
+        );
+
+        assert!(mpp.inspect_session(&credential).await.is_err());
+        assert!(mpp
+            .inspect_session_with_body(&credential, br#"{"model":"openai/gpt-5.6-luna"}"#,)
+            .await
+            .is_ok());
+        assert!(mpp
+            .inspect_session_with_body(&credential, br#"{"model":"openai/gpt-5.6-terra"}"#,)
+            .await
+            .is_err());
     }
 
     #[cfg(feature = "tempo")]

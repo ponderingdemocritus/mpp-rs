@@ -108,6 +108,8 @@ pub mod precompile_voucher;
 pub(crate) mod proof;
 pub mod session;
 pub mod session_receipt;
+#[cfg(all(feature = "tempo", feature = "server"))]
+pub mod session_v2;
 pub mod transaction;
 pub mod transfers;
 pub mod types;
@@ -125,6 +127,15 @@ pub use fee_payer_envelope::{FeePayerEnvelope78, TEMPO_FEE_PAYER_ENVELOPE_TYPE_I
 pub use network::TempoNetwork;
 pub use session::{SessionCredentialPayload, TempoSessionExt, TempoSessionMethodDetails};
 pub use session_receipt::SessionReceipt;
+#[cfg(all(feature = "tempo", feature = "server"))]
+pub use session_v2::{
+    parse_v2_amount, prepare_v2_close_call, prepare_v2_open_transaction, prepare_v2_settle_call,
+    prepare_v2_top_up_transaction, resolve_v2_close_capture, verify_v2_source,
+    PreparedV2OpenTransaction, PreparedV2TopUpTransaction, VerifiedV2ChannelDescriptor,
+    VerifiedV2ManagementTransaction, VerifiedV2OpenCall, VerifiedV2OpenFacts,
+    VerifiedV2OpenReceipt, VerifiedV2TopUpCall, VerifiedV2TopUpFacts, VerifiedV2TopUpReceipt,
+    VerifiedV2VoucherFacts,
+};
 
 /// Deprecated: use [`session_receipt`] instead. Remove in next major version.
 #[deprecated(since = "0.5.0", note = "renamed to session_receipt")]

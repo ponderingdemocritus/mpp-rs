@@ -52,7 +52,7 @@ mod tempo;
 mod stripe;
 
 pub use crate::protocol::traits::{
-    ChargeMethod, ChargeValidation, ErrorCode, SessionMethod, VerificationError,
+    ChargeMethod, ChargeValidation, ErrorCode, SessionInspection, SessionMethod, VerificationError,
 };
 pub use amount::{parse_dollar_amount, AmountError};
 pub use compose::{compose, compose_verify, ChargeVerifier};

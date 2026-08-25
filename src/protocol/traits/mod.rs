@@ -12,7 +12,7 @@ mod charge;
 mod session;
 
 pub use charge::{ChargeMethod, ChargeValidation};
-pub use session::SessionMethod;
+pub use session::{SessionInspection, SessionMethod};
 
 use std::fmt;
 

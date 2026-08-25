@@ -1449,22 +1449,29 @@ mod tests {
     #[test]
     fn test_challenge_serialize_includes_digest() {
         let mut challenge = test_challenge();
-        challenge.digest = Some("sha-256=abc".to_string());
+        challenge.digest =
+            Some("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:".to_string());
 
         let header = challenge.to_header().unwrap();
-        assert!(header.contains(r#"digest="sha-256=abc""#));
+        assert!(
+            header.contains(r#"digest="sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:""#)
+        );
         assert!(header.contains("expires="));
     }
 
     #[test]
     fn test_challenge_roundtrip_with_digest() {
         let mut challenge = test_challenge();
-        challenge.digest = Some("sha-256=abc".to_string());
+        challenge.digest =
+            Some("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:".to_string());
 
         let header = challenge.to_header().unwrap();
         let parsed = PaymentChallenge::from_header(&header).unwrap();
 
-        assert_eq!(parsed.digest.as_deref(), Some("sha-256=abc"));
+        assert_eq!(
+            parsed.digest.as_deref(),
+            Some("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:")
+        );
         assert_eq!(parsed.expires, challenge.expires);
     }
 

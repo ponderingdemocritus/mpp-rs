@@ -16,16 +16,20 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 
-/// A body digest string in the format `"sha-256={base64}"`.
+/// A canonical RFC 9530 SHA-256 digest field value.
+///
+/// The digest bytes are serialized as an RFC 8941 Byte Sequence inside a
+/// dictionary member: `sha-256=:<base64>:`.
 pub type BodyDigest = String;
 
 /// Computes a SHA-256 digest of the given body bytes.
 ///
-/// Returns a digest string in the format `"sha-256={base64}"`.
+/// Returns a canonical RFC 9530 digest field value in the format
+/// `"sha-256=:{base64}:"`.
 pub fn compute(body: &[u8]) -> BodyDigest {
     let hash = Sha256::digest(body);
     let b64 = STANDARD.encode(hash);
-    format!("sha-256={b64}")
+    format!("sha-256=:{b64}:")
 }
 
 /// Serializes `body` to JSON, then computes its SHA-256 digest.
@@ -46,7 +50,10 @@ mod tests {
     #[test]
     fn test_compute() {
         let digest = compute(b"hello");
-        assert!(digest.starts_with("sha-256="));
+        assert_eq!(
+            digest,
+            "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"
+        );
     }
 
     #[test]
@@ -76,7 +83,8 @@ mod tests {
             amount: "1000".to_string(),
         };
         let digest = compute_json(&body);
-        assert!(digest.starts_with("sha-256="));
+        assert!(digest.starts_with("sha-256=:"));
+        assert!(digest.ends_with(':'));
 
         // Should match computing from the raw JSON bytes
         let json = serde_json::to_vec(&body).unwrap();
@@ -88,5 +96,19 @@ mod tests {
         let digest = compute(b"");
         assert!(verify(&digest, b""));
         assert!(!verify(&digest, b"x"));
+    }
+
+    #[test]
+    fn test_verify_rejects_legacy_or_non_canonical_digest_fields() {
+        let canonical = compute(b"hello");
+        assert!(verify(&canonical, b"hello"));
+        assert!(!verify(
+            "sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+            b"hello"
+        ));
+        assert!(!verify(
+            "SHA-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:",
+            b"hello"
+        ));
     }
 }

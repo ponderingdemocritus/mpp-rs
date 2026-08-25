@@ -12,6 +12,7 @@
 use super::challenge::{PaymentChallenge, PaymentCredential, Receipt};
 use super::types::{base64url_decode, base64url_encode, Base64UrlJson, IntentName, MethodName};
 use crate::error::{MppError, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashMap;
 
 /// Maximum length for base64url-encoded tokens to prevent memory exhaustion DoS.
@@ -213,9 +214,17 @@ fn is_iso8601_timestamp(s: &str) -> bool {
 
 /// Validate digest format.
 ///
-/// Matches TypeScript SDK behavior: digest must start with `sha-256=`.
+/// Accept only the canonical RFC 9530 SHA-256 dictionary member form.
 fn is_valid_digest_format(d: &str) -> bool {
-    d.starts_with("sha-256=")
+    let Some(encoded) = d
+        .strip_prefix("sha-256=:")
+        .and_then(|value| value.strip_suffix(':'))
+    else {
+        return false;
+    };
+    STANDARD
+        .decode(encoded)
+        .is_ok_and(|bytes| bytes.len() == 32 && STANDARD.encode(bytes) == encoded)
 }
 
 /// Parse a single WWW-Authenticate header into a PaymentChallenge.
@@ -860,7 +869,8 @@ mod tests {
     fn test_credential_roundtrip_with_optional_fields() {
         let mut challenge = test_challenge();
         challenge.expires = Some("2025-06-01T00:00:00Z".to_string());
-        challenge.digest = Some("sha-256=abc123".to_string());
+        challenge.digest =
+            Some("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:".to_string());
 
         let credential = PaymentCredential::with_source(
             challenge.to_echo(),
@@ -875,7 +885,10 @@ mod tests {
             parsed.challenge.expires,
             Some("2025-06-01T00:00:00Z".to_string())
         );
-        assert_eq!(parsed.challenge.digest, Some("sha-256=abc123".to_string()));
+        assert_eq!(
+            parsed.challenge.digest,
+            Some("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:".to_string())
+        );
     }
 
     #[test]
@@ -931,6 +944,17 @@ mod tests {
         let token = base64url_encode(json.as_bytes());
         let result = parse_authorization(&format!("Payment {}", token));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_authorization_rejects_legacy_sha256_digest_syntax() {
+        let mut challenge = test_challenge();
+        challenge.digest = Some("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=".to_string());
+        let credential =
+            PaymentCredential::new(challenge.to_echo(), PaymentPayload::transaction("0xabc"));
+        let token = base64url_encode(serde_json::to_string(&credential).unwrap().as_bytes());
+
+        assert!(parse_authorization(&format!("Payment {token}")).is_err());
     }
 
     #[test]

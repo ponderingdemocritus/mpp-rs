@@ -120,6 +120,34 @@ impl SessionReceipt {
     /// Convert to a base [`Receipt`] for protocol-level compatibility.
     #[must_use]
     pub fn to_base_receipt(&self) -> Receipt {
+        let mut extensions = serde_json::Map::new();
+        extensions.insert(
+            "intent".into(),
+            serde_json::Value::String(self.intent.clone()),
+        );
+        extensions.insert(
+            "challengeId".into(),
+            serde_json::Value::String(self.challenge_id.clone()),
+        );
+        extensions.insert(
+            "channelId".into(),
+            serde_json::Value::String(self.channel_id.clone()),
+        );
+        extensions.insert(
+            "acceptedCumulative".into(),
+            serde_json::Value::String(self.accepted_cumulative.clone()),
+        );
+        extensions.insert(
+            "spent".into(),
+            serde_json::Value::String(self.spent.clone()),
+        );
+        if let Some(units) = self.units {
+            extensions.insert("units".into(), serde_json::Value::Number(units.into()));
+        }
+        if let Some(tx_hash) = &self.tx_hash {
+            extensions.insert("txHash".into(), serde_json::Value::String(tx_hash.clone()));
+        }
+
         Receipt {
             status: ReceiptStatus::Success,
             method: MethodName::new(&self.method),
@@ -127,7 +155,7 @@ impl SessionReceipt {
             reference: self.reference.clone(),
             external_id: None,
             subscription_id: None,
-            extensions: serde_json::Map::new(),
+            extensions,
         }
     }
 }
@@ -225,19 +253,28 @@ mod tests {
 
     #[test]
     fn test_to_base_receipt() {
-        let receipt = SessionReceipt::new(
+        let mut receipt = SessionReceipt::new(
             "2026-01-01T00:00:00Z",
             "challenge-123",
             "0xabc",
             "5000",
             "1000",
         );
+        receipt.units = Some(42);
+        receipt.tx_hash = Some("0xdef".to_string());
 
         let base = receipt.to_base_receipt();
         assert!(base.is_success());
         assert_eq!(base.method.as_str(), "tempo");
         assert_eq!(base.timestamp, "2026-01-01T00:00:00Z");
         assert_eq!(base.reference, "0xabc");
+        assert_eq!(base.extensions["intent"], "session");
+        assert_eq!(base.extensions["challengeId"], "challenge-123");
+        assert_eq!(base.extensions["channelId"], "0xabc");
+        assert_eq!(base.extensions["acceptedCumulative"], "5000");
+        assert_eq!(base.extensions["spent"], "1000");
+        assert_eq!(base.extensions["units"], 42);
+        assert_eq!(base.extensions["txHash"], "0xdef");
     }
 
     #[test]

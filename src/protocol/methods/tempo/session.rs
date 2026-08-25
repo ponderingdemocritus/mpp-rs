@@ -799,6 +799,48 @@ mod tests {
     }
 
     #[test]
+    fn v2_payload_ignores_unknown_extensions_but_keeps_known_facts() {
+        let json = format!(
+            r#"{{
+                "action":"voucher",
+                "channelId":"0x{}",
+                "descriptor":{{
+                    "payer":"0x1111111111111111111111111111111111111111",
+                    "payee":"0x2222222222222222222222222222222222222222",
+                    "operator":"0x3333333333333333333333333333333333333333",
+                    "token":"0x4444444444444444444444444444444444444444",
+                    "salt":"0x{}",
+                    "authorizedSigner":"0x5555555555555555555555555555555555555555",
+                    "expiringNonceHash":"0x{}",
+                    "futureDescriptorExtension":{{"enabled":true}}
+                }},
+                "cumulativeAmount":"01",
+                "signature":"0x{}",
+                "futureCredentialExtension":[1,2,3]
+            }}"#,
+            "aa".repeat(32),
+            "bb".repeat(32),
+            "cc".repeat(32),
+            "dd".repeat(65),
+        );
+        let payload: SessionCredentialPayload = serde_json::from_str(&json).unwrap();
+        match payload {
+            SessionCredentialPayload::Voucher {
+                descriptor,
+                cumulative_amount,
+                ..
+            } => {
+                assert_eq!(cumulative_amount, "01");
+                assert_eq!(
+                    descriptor.unwrap().operator,
+                    "0x3333333333333333333333333333333333333333"
+                );
+            }
+            _ => panic!("expected voucher"),
+        }
+    }
+
+    #[test]
     fn test_network_moderato() {
         let req = test_session_request();
         let network = req.network();

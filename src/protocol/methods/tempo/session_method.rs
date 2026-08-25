@@ -18,7 +18,9 @@ use super::voucher::verify_voucher;
 use super::{INTENT_SESSION, METHOD_NAME};
 use crate::protocol::core::{PaymentCredential, Receipt};
 use crate::protocol::intents::SessionRequest;
-use crate::protocol::traits::{SessionMethod as SessionMethodTrait, VerificationError};
+use crate::protocol::traits::{
+    SessionInspection, SessionMethod as SessionMethodTrait, VerificationError,
+};
 
 // ==================== ChannelStore ====================
 
@@ -448,6 +450,367 @@ where
             .as_ref()
             .and_then(|s| s.parse::<u128>().ok())
             .unwrap_or(self.config.min_voucher_delta)
+    }
+
+    fn inspect_v2_descriptor(
+        credential: &PaymentCredential,
+        request: &SessionRequest,
+        details: &TempoSessionMethodDetails,
+        descriptor: &super::session::ChannelDescriptor,
+        channel_id: &str,
+    ) -> Result<super::VerifiedV2ChannelDescriptor, VerificationError> {
+        let descriptor = super::VerifiedV2ChannelDescriptor::inspect(descriptor)?;
+        let chain_id = details.chain_id.ok_or_else(|| {
+            VerificationError::invalid_payload("v2 session challenge is missing chainId")
+        })?;
+        let escrow = Self::parse_address(&details.escrow_contract)?;
+        let claimed_channel_id = Self::parse_channel_id(channel_id)?;
+        if descriptor.channel_id(escrow, chain_id) != claimed_channel_id {
+            return Err(VerificationError::credential_mismatch(
+                "TIP-1034 channelId does not match its descriptor, escrow, and chain",
+            ));
+        }
+        let expected_payee = request
+            .recipient
+            .as_deref()
+            .ok_or_else(|| {
+                VerificationError::invalid_payload("session challenge missing recipient")
+            })
+            .and_then(Self::parse_address)?;
+        let expected_token = Self::parse_address(&request.currency)?;
+        let expected_operator = details
+            .operator
+            .as_deref()
+            .map(Self::parse_address)
+            .transpose()?
+            .unwrap_or(Address::ZERO);
+        if descriptor.payee != expected_payee
+            || descriptor.token != expected_token
+            || descriptor.operator != expected_operator
+        {
+            return Err(VerificationError::credential_mismatch(
+                "TIP-1034 descriptor does not match the challenged payee, token, and operator",
+            ));
+        }
+        if let Some(expected_channel_id) = details.channel_id.as_deref() {
+            if Self::parse_channel_id(expected_channel_id)? != claimed_channel_id {
+                return Err(VerificationError::credential_mismatch(
+                    "TIP-1034 credential does not match the challenged channelId",
+                ));
+            }
+        }
+        let source = credential.source.as_deref().ok_or_else(|| {
+            VerificationError::credential_mismatch("v2 session credential is missing source")
+        })?;
+        super::verify_v2_source(source, chain_id, descriptor.payer)?;
+        Ok(descriptor)
+    }
+
+    fn validate_v2_stored_channel(
+        channel: &ChannelState,
+        descriptor: &super::VerifiedV2ChannelDescriptor,
+        channel_id: B256,
+        escrow: Address,
+        chain_id: u64,
+    ) -> Result<(), VerificationError> {
+        if Self::parse_channel_id(&channel.channel_id)? != channel_id
+            || channel.chain_id != chain_id
+            || channel.escrow_contract != escrow
+            || channel.payer != descriptor.payer
+            || channel.payee != descriptor.payee
+            || channel.token != descriptor.token
+        {
+            return Err(VerificationError::credential_mismatch(
+                "TIP-1034 descriptor does not match durable channel identity",
+            ));
+        }
+        let signer = if descriptor.authorized_signer.is_zero() {
+            descriptor.payer
+        } else {
+            descriptor.authorized_signer
+        };
+        if channel.authorized_signer != signer {
+            return Err(VerificationError::credential_mismatch(
+                "TIP-1034 descriptor signer does not match durable channel state",
+            ));
+        }
+        if channel.finalized || channel.closing || channel.close_requested_at != 0 {
+            return Err(VerificationError::channel_closed(
+                "TIP-1034 channel is closed or closing",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_v2_transaction_expiry(
+        credential: &PaymentCredential,
+        transaction: &super::VerifiedV2ManagementTransaction,
+    ) -> Result<(), VerificationError> {
+        let Some(challenge_expires) = credential.challenge.expires.as_deref() else {
+            return Ok(());
+        };
+        let challenge_expires = time::OffsetDateTime::parse(
+            challenge_expires,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .map_err(|_| VerificationError::invalid_payload("invalid challenge expiry"))?
+        .unix_timestamp();
+        let challenge_expires = u64::try_from(challenge_expires)
+            .map_err(|_| VerificationError::invalid_payload("invalid challenge expiry"))?;
+        let valid_before = transaction.valid_before.ok_or_else(|| {
+            VerificationError::invalid_payload("v2 management transaction is missing validBefore")
+        })?;
+        if valid_before > challenge_expires.saturating_add(60) {
+            return Err(VerificationError::credential_mismatch(
+                "v2 transaction validity exceeds the challenge expiry allowance",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn inspect_v2_session(
+        &self,
+        credential: &PaymentCredential,
+        request: &SessionRequest,
+    ) -> Result<SessionInspection, VerificationError> {
+        let details = self.resolve_method_details(request)?;
+        if details.session_protocol.as_deref() != Some(super::session::SESSION_PROTOCOL_TIP1034) {
+            return Err(VerificationError::invalid_payload(
+                "non-mutating Tempo inspection requires sessionProtocol v2",
+            ));
+        }
+        if details.machine_token_enabled == Some(true) {
+            return Err(VerificationError::invalid_payload(
+                "machine-token v2 inspection requires its dedicated lifecycle",
+            ));
+        }
+        let chain_id = details.chain_id.ok_or_else(|| {
+            VerificationError::invalid_payload("v2 session challenge is missing chainId")
+        })?;
+        let escrow = Self::parse_address(&details.escrow_contract)?;
+        let payload: SessionCredentialPayload = credential.payload_as().map_err(|error| {
+            VerificationError::invalid_payload(format!("expected session payload: {error}"))
+        })?;
+
+        let verified = match &payload {
+            SessionCredentialPayload::Open {
+                channel_id,
+                transaction,
+                descriptor,
+                authorized_signer,
+                cumulative_amount,
+                signature,
+                ..
+            } => {
+                let descriptor_wire = descriptor.as_ref().ok_or_else(|| {
+                    VerificationError::invalid_payload(
+                        "v2 open credential is missing its channel descriptor",
+                    )
+                })?;
+                let descriptor = Self::inspect_v2_descriptor(
+                    credential,
+                    request,
+                    &details,
+                    descriptor_wire,
+                    channel_id,
+                )?;
+                if let Some(authorized_signer) = authorized_signer {
+                    if Self::parse_address(authorized_signer)? != descriptor.authorized_signer {
+                        return Err(VerificationError::credential_mismatch(
+                            "open authorizedSigner does not match the v2 descriptor",
+                        ));
+                    }
+                }
+                let tx_bytes = transaction.parse::<Bytes>().map_err(|_| {
+                    VerificationError::invalid_payload("invalid v2 open transaction hex")
+                })?;
+                let channel_id = Self::parse_channel_id(channel_id)?;
+                let facts = super::VerifiedV2OpenFacts::inspect(
+                    &tx_bytes,
+                    descriptor.clone(),
+                    channel_id,
+                    escrow,
+                    chain_id,
+                )?;
+                Self::validate_v2_transaction_expiry(credential, &facts.transaction)?;
+                if facts.transaction.fee_payer_envelope && details.fee_payer != Some(true) {
+                    return Err(VerificationError::credential_mismatch(
+                        "fee-payer envelope was not requested by the challenge",
+                    ));
+                }
+                let request_amount = super::parse_v2_amount(&request.amount, "amount")?;
+                if facts.open.deposit < request_amount {
+                    return Err(VerificationError::insufficient_balance(
+                        "v2 open deposit does not cover one challenged unit",
+                    ));
+                }
+                let cumulative_amount =
+                    super::parse_v2_amount(cumulative_amount, "cumulativeAmount")?;
+                if cumulative_amount > facts.open.deposit {
+                    return Err(VerificationError::amount_exceeds_deposit(
+                        "initial voucher amount exceeds the v2 open deposit",
+                    ));
+                }
+                let signature = Self::parse_signature(signature)?;
+                let voucher = super::VerifiedV2VoucherFacts::inspect(
+                    descriptor,
+                    channel_id,
+                    cumulative_amount,
+                    &signature,
+                    escrow,
+                    chain_id,
+                )?;
+                serde_json::json!({
+                    "action": "open",
+                    "open": facts,
+                    "voucher": voucher,
+                })
+            }
+            SessionCredentialPayload::TopUp {
+                channel_id,
+                transaction,
+                descriptor,
+                additional_deposit,
+                ..
+            } => {
+                let descriptor_wire = descriptor.as_ref().ok_or_else(|| {
+                    VerificationError::invalid_payload(
+                        "v2 top-up credential is missing its channel descriptor",
+                    )
+                })?;
+                let descriptor = Self::inspect_v2_descriptor(
+                    credential,
+                    request,
+                    &details,
+                    descriptor_wire,
+                    channel_id,
+                )?;
+                let channel_id_typed = Self::parse_channel_id(channel_id)?;
+                let channel = self.store.get_channel(channel_id).await?.ok_or_else(|| {
+                    VerificationError::channel_not_found("v2 top-up channel not found")
+                })?;
+                Self::validate_v2_stored_channel(
+                    &channel,
+                    &descriptor,
+                    channel_id_typed,
+                    escrow,
+                    chain_id,
+                )?;
+                let additional_deposit =
+                    super::parse_v2_amount(additional_deposit, "additionalDeposit")?;
+                let tx_bytes = transaction.parse::<Bytes>().map_err(|_| {
+                    VerificationError::invalid_payload("invalid v2 top-up transaction hex")
+                })?;
+                let facts = super::VerifiedV2TopUpFacts::inspect(
+                    &tx_bytes,
+                    descriptor,
+                    channel_id_typed,
+                    additional_deposit,
+                    escrow,
+                    chain_id,
+                )?;
+                Self::validate_v2_transaction_expiry(credential, &facts.transaction)?;
+                if facts.transaction.fee_payer_envelope && details.fee_payer != Some(true) {
+                    return Err(VerificationError::credential_mismatch(
+                        "fee-payer envelope was not requested by the challenge",
+                    ));
+                }
+                serde_json::json!({ "action": "topUp", "topUp": facts })
+            }
+            SessionCredentialPayload::Voucher {
+                channel_id,
+                descriptor,
+                cumulative_amount,
+                signature,
+                ..
+            }
+            | SessionCredentialPayload::Close {
+                channel_id,
+                descriptor,
+                cumulative_amount,
+                signature,
+                ..
+            } => {
+                let is_close = matches!(payload, SessionCredentialPayload::Close { .. });
+                let descriptor_wire = descriptor.as_ref().ok_or_else(|| {
+                    VerificationError::invalid_payload(
+                        "v2 voucher credential is missing its channel descriptor",
+                    )
+                })?;
+                let descriptor = Self::inspect_v2_descriptor(
+                    credential,
+                    request,
+                    &details,
+                    descriptor_wire,
+                    channel_id,
+                )?;
+                let channel_id_typed = Self::parse_channel_id(channel_id)?;
+                let channel = self.store.get_channel(channel_id).await?.ok_or_else(|| {
+                    VerificationError::channel_not_found("v2 voucher channel not found")
+                })?;
+                Self::validate_v2_stored_channel(
+                    &channel,
+                    &descriptor,
+                    channel_id_typed,
+                    escrow,
+                    chain_id,
+                )?;
+                let cumulative_amount =
+                    super::parse_v2_amount(cumulative_amount, "cumulativeAmount")?;
+                if cumulative_amount > channel.deposit {
+                    return Err(VerificationError::amount_exceeds_deposit(
+                        "v2 voucher amount exceeds durable channel deposit",
+                    ));
+                }
+                let signature = Self::parse_signature(signature)?;
+                let voucher = super::VerifiedV2VoucherFacts::inspect(
+                    descriptor,
+                    channel_id_typed,
+                    cumulative_amount,
+                    &signature,
+                    escrow,
+                    chain_id,
+                )?;
+                if is_close {
+                    let capture_amount = super::resolve_v2_close_capture(
+                        cumulative_amount,
+                        channel.spent,
+                        channel.settled_on_chain,
+                        channel.deposit,
+                    )?;
+                    let prepared = super::prepare_v2_close_call(
+                        &voucher,
+                        capture_amount,
+                        channel.deposit,
+                        escrow,
+                    )?;
+                    serde_json::json!({
+                        "action": "close",
+                        "captureAmount": capture_amount.to_string(),
+                        "preparedCall": {
+                            "to": escrow,
+                            "data": alloy::hex::encode_prefixed(prepared.input),
+                        },
+                        "voucher": voucher,
+                    })
+                } else {
+                    if cumulative_amount < channel.highest_voucher_amount {
+                        return Err(VerificationError::credential_mismatch(
+                            "v2 voucher amount is below the highest accepted voucher",
+                        ));
+                    }
+                    let delta = cumulative_amount.saturating_sub(channel.highest_voucher_amount);
+                    if delta != 0 && delta < self.resolve_min_delta(&details) {
+                        return Err(VerificationError::insufficient_balance(
+                            "v2 voucher increase is below minVoucherDelta",
+                        ));
+                    }
+                    serde_json::json!({ "action": "voucher", "voucher": voucher })
+                }
+            }
+        };
+
+        Ok(SessionInspection::new(credential, request, verified))
     }
 
     /// Verify that the open transaction's derived channel ID matches the claimed channelId.
@@ -1434,6 +1797,36 @@ where
         METHOD_NAME
     }
 
+    fn supports_inspection(&self) -> bool {
+        true
+    }
+
+    fn should_inspect(&self, _credential: &PaymentCredential, request: &SessionRequest) -> bool {
+        self.resolve_method_details(request).is_ok_and(|details| {
+            details.session_protocol.as_deref() == Some(super::session::SESSION_PROTOCOL_TIP1034)
+        })
+    }
+
+    fn inspect(
+        &self,
+        credential: &PaymentCredential,
+        request: &SessionRequest,
+    ) -> impl Future<Output = Result<SessionInspection, VerificationError>> + Send {
+        let this = self.clone();
+        let credential = credential.clone();
+        let request = request.clone();
+        async move {
+            if credential.challenge.method.as_str() != METHOD_NAME
+                || credential.challenge.intent.as_str() != INTENT_SESSION
+            {
+                return Err(VerificationError::credential_mismatch(
+                    "credential is not a tempo/session credential",
+                ));
+            }
+            this.inspect_v2_session(&credential, &request).await
+        }
+    }
+
     fn challenge_method_details(&self) -> Option<serde_json::Value> {
         let details = super::session::TempoSessionMethodDetails {
             escrow_contract: format!("{:#x}", self.config.escrow_contract),
@@ -1500,6 +1893,13 @@ where
             }
 
             let details = this.resolve_method_details(&request)?;
+
+            if details.session_protocol.as_deref() == Some(super::session::SESSION_PROTOCOL_TIP1034)
+            {
+                return Err(VerificationError::new(
+                    "v2 session effects require the explicit inspect/prepare lifecycle",
+                ));
+            }
 
             let merchant = request
                 .recipient
@@ -3074,6 +3474,123 @@ mod tests {
         );
         let credential = PaymentCredential::new(challenge.to_echo(), payload);
         (request, credential)
+    }
+
+    #[tokio::test]
+    async fn v2_open_inspection_returns_typed_facts_without_mutating_store() {
+        use alloy::{
+            eips::Encodable2718,
+            primitives::{TxKind, U256},
+            signers::{local::PrivateKeySigner, SignerSync},
+            sol_types::SolCall,
+        };
+        use tempo_alloy::{
+            contracts::precompiles::ITIP20ChannelReserve,
+            primitives::{transaction::Call, TempoTransaction},
+        };
+
+        let store = Arc::new(InMemoryChannelStore::new());
+        let method = test_session_method(Arc::clone(&store));
+        let payer = PrivateKeySigner::random();
+        let escrow = method.config.escrow_contract;
+        let payee = Address::repeat_byte(0x22);
+        let operator = Address::repeat_byte(0x33);
+        let token = Address::repeat_byte(0x44);
+        let salt = B256::repeat_byte(0x55);
+        let open = ITIP20ChannelReserve::openCall::new((
+            payee,
+            operator,
+            token,
+            alloy::primitives::Uint::<96, 2>::from(5_000),
+            salt,
+            payer.address(),
+        ));
+        let tx = TempoTransaction {
+            chain_id: 42431,
+            nonce: 1,
+            nonce_key: tempo_alloy::primitives::transaction::TEMPO_EXPIRING_NONCE_KEY,
+            gas_limit: 500_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            fee_token: Some(Address::repeat_byte(0x88)),
+            calls: vec![Call {
+                to: TxKind::Call(escrow),
+                value: U256::ZERO,
+                input: Bytes::from(open.abi_encode()),
+            }],
+            valid_before: std::num::NonZeroU64::new(2_000_000_000),
+            ..Default::default()
+        };
+        let signature = payer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let tx = tx.into_signed(signature.into());
+        let (recovered, expiring_nonce_hash) = tx
+            .recover_signer_with_expiring_nonce_hash()
+            .expect("signed expiring transaction");
+        assert_eq!(recovered, payer.address());
+        let descriptor = super::super::session::ChannelDescriptor {
+            payer: payer.address().to_string(),
+            payee: payee.to_string(),
+            operator: operator.to_string(),
+            token: token.to_string(),
+            salt: salt.to_string(),
+            authorized_signer: payer.address().to_string(),
+            expiring_nonce_hash: expiring_nonce_hash.unwrap().to_string(),
+        };
+        let descriptor_typed = super::super::VerifiedV2ChannelDescriptor::inspect(&descriptor)
+            .expect("valid descriptor");
+        let channel_id = descriptor_typed.channel_id(escrow, 42431);
+        let voucher_hash =
+            super::super::precompile_voucher_signing_hash_with_escrow(channel_id, 0, escrow, 42431)
+                .unwrap();
+        let voucher_signature = payer.sign_hash_sync(&voucher_hash).unwrap();
+        let request = SessionRequest {
+            amount: "1000".to_string(),
+            currency: token.to_string(),
+            recipient: Some(payee.to_string()),
+            method_details: Some(serde_json::json!({
+                "escrowContract": escrow,
+                "chainId": 42431,
+                "operator": operator,
+                "sessionProtocol": "v2",
+            })),
+            ..Default::default()
+        };
+        let challenge = crate::protocol::core::PaymentChallenge::new(
+            "v2-open",
+            "api.example.com",
+            METHOD_NAME,
+            INTENT_SESSION,
+            crate::protocol::core::Base64UrlJson::from_typed(&request).unwrap(),
+        );
+        let credential = crate::protocol::core::PaymentCredential::with_source(
+            challenge.to_echo(),
+            format!("did:pkh:eip155:42431:{}", payer.address()),
+            SessionCredentialPayload::Open {
+                payload_type: "transaction".to_string(),
+                channel_id: channel_id.to_string(),
+                transaction: alloy::hex::encode_prefixed(tx.encoded_2718()),
+                descriptor: Some(descriptor),
+                settlement_route: None,
+                authorized_signer: Some(payer.address().to_string()),
+                cumulative_amount: "0".to_string(),
+                signature: alloy::hex::encode_prefixed(voucher_signature.as_bytes()),
+            },
+        );
+
+        let inspection = method.inspect(&credential, &request).await.unwrap();
+        assert_eq!(inspection.details["action"], "open");
+        assert_eq!(
+            inspection.details["open"]["channelId"],
+            channel_id.to_string()
+        );
+        assert!(store.get_channel_sync(&channel_id.to_string()).is_none());
+
+        let error = method
+            .verify_session(&credential, &request)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("explicit inspect/prepare"));
+        assert!(store.get_channel_sync(&channel_id.to_string()).is_none());
     }
 
     #[tokio::test]

@@ -214,12 +214,16 @@ fn is_iso8601_timestamp(s: &str) -> bool {
 
 /// Validate digest format.
 ///
-/// Accept only the canonical RFC 9530 SHA-256 dictionary member form.
+/// Accept the MPP protocol syntax and the RFC 9530 structured-field syntax.
 fn is_valid_digest_format(d: &str) -> bool {
-    let Some(encoded) = d
+    let encoded = if let Some(encoded) = d
         .strip_prefix("sha-256=:")
         .and_then(|value| value.strip_suffix(':'))
-    else {
+    {
+        encoded
+    } else if let Some(encoded) = d.strip_prefix("sha-256=") {
+        encoded
+    } else {
         return false;
     };
     STANDARD
@@ -947,14 +951,27 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_authorization_rejects_legacy_sha256_digest_syntax() {
+    fn test_parse_authorization_accepts_protocol_sha256_digest_syntax() {
         let mut challenge = test_challenge();
         challenge.digest = Some("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=".to_string());
         let credential =
             PaymentCredential::new(challenge.to_echo(), PaymentPayload::transaction("0xabc"));
         let token = base64url_encode(serde_json::to_string(&credential).unwrap().as_bytes());
 
-        assert!(parse_authorization(&format!("Payment {token}")).is_err());
+        let parsed = parse_authorization(&format!("Payment {token}")).unwrap();
+        assert_eq!(parsed.challenge.digest, challenge.digest);
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_accepts_protocol_sha256_digest_syntax() {
+        let header = r#"Payment id="abc", realm="api", method="tempo", intent="charge", request="e30", digest="sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=""#;
+
+        let challenge = parse_www_authenticate(header).unwrap();
+
+        assert_eq!(
+            challenge.digest.as_deref(),
+            Some("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+        );
     }
 
     #[test]
